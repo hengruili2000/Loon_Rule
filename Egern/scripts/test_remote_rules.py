@@ -65,18 +65,50 @@ class ConversionTests(unittest.TestCase):
             self.assertFalse((root / 'rules/B.yaml').exists())
             self.assertFalse((root / 'rules/sync-report.json').exists())
 
+    def test_multi_source_merge_and_dedup(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp); (root / 'sources').mkdir(); (root / 'rules').mkdir()
+            specs = [{
+                'id': 'Merged',
+                'standalone': True,
+                'source_urls': ['https://example/1', 'https://example/2'],
+            }]
+            (root / 'sources/remote-rules.json').write_text(json.dumps(specs))
+            def fetch(url):
+                if url.endswith('/1'):
+                    return 'DOMAIN-SUFFIX,a.example\nIP-CIDR,1.1.1.0/24,no-resolve\nPROCESS-NAME,proc1'
+                return 'DOMAIN-SUFFIX,A.Example\nDOMAIN,b.example\nIP-CIDR,1.1.1.0/24,no-resolve'
+            report = sync(root, fetch)
+            src = report['sources'][0]
+            self.assertEqual(src['input_rules'], 6)
+            self.assertEqual(src['converted_rules'], 3)
+            self.assertEqual(len(src['omitted_rules']), 3)
+            self.assertEqual(src['input_rules'], src['converted_rules'] + len(src['omitted_rules']))
+            merged_text = (root / 'rules/Merged.yaml').read_text()
+            self.assertIn('no_resolve: true', merged_text)
+            self.assertIn('"b.example"', merged_text)
+
+            (root / 'rules/Merged.yaml').write_text('keep-previous')
+            def bad_mixed(url):
+                return 'IP-CIDR,1.1.1.0/24,no-resolve' if url.endswith('/1') else 'IP-CIDR,2.2.2.0/24'
+            with self.assertRaises(ValueError):
+                sync(root, bad_mixed)
+            self.assertEqual((root / 'rules/Merged.yaml').read_text(), 'keep-previous')
+
     def test_published_artifacts_and_profile_references(self):
         report = json.loads((ROOT / 'rules/sync-report.json').read_text())
         specs = json.loads((ROOT / 'sources/remote-rules.json').read_text())
+        spec_by_id = {x['id']: x for x in specs}
         self.assertEqual(report['sync_interval_seconds'], 86400)
-        self.assertEqual({x['id'] for x in report['sources']}, {x['id'] for x in specs})
+        self.assertEqual({x['id'] for x in report['sources']}, set(spec_by_id))
         profile = (ROOT / 'Egern_custom.yaml').read_text()
         for source in report['sources']:
             content = (ROOT / source['output']).read_bytes()
             self.assertEqual(hashlib.sha256(content).hexdigest(), source['output_sha256'])
             self.assertEqual(source['input_rules'], source['converted_rules'] + len(source['omitted_rules']))
             self.assertGreater(source['converted_rules'], 0)
-            self.assertIn('/Egern/rules/' + source['id'] + '.yaml', profile)
+            if not spec_by_id[source['id']].get('standalone', False):
+                self.assertIn('/Egern/rules/' + source['id'] + '.yaml', profile)
         self.assertNotIn('native-snapshot', (ROOT / 'conversion-report.json').read_text())
 
 if __name__ == '__main__':
